@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""Cutest Cat Photo Contest — entry generator.
+"""Cutest Cat Photo Contest - entry generator (pure standard library).
 
-Draws one cute kitten portrait with PIL (no network, no randomness) and
-writes it to /output/entry.png (1024x1024 PNG, well under the 1 MiB cap).
+Draws one cute kitten portrait with nothing but the Python standard
+library (math / os / struct / sys / zlib) and writes it to
+/output/entry.png: 1024x1024 PNG, well under the 1 MiB cap.
 
 The picture: a big-eyed ginger kitten with its paws raised together in a
-begging pose, pink bow, blush cheeks, yarn ball — drawn at 2x supersample
-and downscaled for smooth edges.
+begging pose, pink bow, blush cheeks, yarn ball, on a cream background.
+Everything is rasterised by hand into an RGB bytearray at 2x resolution
+and box-downsampled for smooth edges; the PNG file is encoded by hand
+too (zlib + struct, filter 0). No randomness, no network, deterministic.
 """
 
+import math
 import os
+import struct
+import sys
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+SIZE = 1024          # final image size
+SS = 2               # supersample factor
+W = SIZE * SS        # working canvas size
+OUT_DIR = "/output"
+OUT_PATH = os.path.join(OUT_DIR, "entry.png")
 
-SIZE = 1024
-SS = 2  # supersample factor
-W = SIZE * SS
-
-# Palette — soft, warm, gentle.
+# ---------------------------------------------------------------- palette
 CREAM_TOP = (255, 246, 232)
 CREAM_BOT = (255, 224, 192)
 GLOW = (255, 214, 170)
@@ -32,237 +39,395 @@ PINK_SOFT = (255, 183, 197)
 EYE_BROWN = (74, 52, 32)
 NOSE_PINK = (235, 110, 130)
 WHISKER = (120, 96, 80)
+MOUTH = (150, 90, 70)
+YARN = (244, 120, 110)
+YARN_DARK = (214, 84, 76)
+YARN_LIGHT = (255, 160, 148)
+SHADOW = (214, 164, 120)
+BLUSH = (255, 120, 150)
+
+# ---------------------------------------------------------------- canvas
+# Working buffer: W x W RGB bytes, row-major.
+BUF = bytearray(W * W * 3)
 
 
-def _ellipse(d, box, **kw):
-    d.ellipse(box, **kw)
+def _off(x, y):
+    return (y * W + x) * 3
 
 
-def _rr(d, box, r, **kw):
-    """Rounded rectangle."""
-    d.rounded_rectangle(box, radius=r, **kw)
+def mix(fg, bg, alpha):
+    """Blend one channel set: fg over bg at alpha (0..255)."""
+    inv = 255 - alpha
+    return ((fg[0] * alpha + bg[0] * inv) // 255,
+            (fg[1] * alpha + bg[1] * inv) // 255,
+            (fg[2] * alpha + bg[2] * inv) // 255)
 
 
-def _soft_ellipse(layer, box, color):
-    """Blurred ellipse on an overlay layer (soft glow / blush)."""
-    d = ImageDraw.Draw(layer)
-    d.ellipse(box, fill=color)
-    return layer
+def fill_row(y, x0, x1, rgb):
+    """Fill [x0, x1) on row y with a solid colour (clipped)."""
+    if x0 < 0:
+        x0 = 0
+    if x1 > W:
+        x1 = W
+    n = x1 - x0
+    if n <= 0 or y < 0 or y >= W:
+        return
+    o = _off(x0, y)
+    BUF[o:o + n * 3] = bytes(rgb) * n
 
 
-def _ear(d, tip, base_left, base_right, fill, inner):
-    """Rounded triangle ear with a pink inner ear."""
-    d.polygon([tip, base_left, base_right], fill=fill)
+def fill_rect(x0, y0, x1, y1, rgb):
+    for y in range(max(0, y0), min(W, y1)):
+        fill_row(y, x0, x1, rgb)
+
+
+def bg_vertical_gradient():
+    """Cream gradient, light at the top, warmer at the bottom."""
+    for y in range(W):
+        t = y / (W - 1)
+        rgb = tuple(int(CREAM_TOP[i] + (CREAM_BOT[i] - CREAM_TOP[i]) * t)
+                    for i in range(3))
+        o = y * W * 3
+        BUF[o:o + W * 3] = bytes(rgb) * W
+
+
+def bg_at(y):
+    """Background gradient colour at row y (used to blend soft shapes)."""
+    t = y / (W - 1)
+    return tuple(int(CREAM_TOP[i] + (CREAM_BOT[i] - CREAM_TOP[i]) * t)
+                 for i in range(3))
+
+
+# ------------------------------------------------------------- rasteriser
+def ellipse(cx, cy, rx, ry, rgb):
+    """Solid filled ellipse, scanline by scanline."""
+    for y in range(max(0, cy - ry), min(W, cy + ry + 1)):
+        dy = (y - cy) / ry
+        rem = 1.0 - dy * dy
+        if rem <= 0:
+            continue
+        hw = int(rx * math.sqrt(rem))
+        fill_row(y, cx - hw, cx + hw + 1, rgb)
+
+
+def ellipse_soft(cx, cy, rx, ry, rgb, alpha, base):
+    """Filled ellipse blended over a constant base colour (per row).
+
+    `base` is either one RGB tuple or a callable base(y) -> RGB tuple.
+    Used for soft shapes (shadow, dots) over the vertical gradient.
+    """
+    fn = base if callable(base) else (lambda _y: base)
+    for y in range(max(0, cy - ry), min(W, cy + ry + 1)):
+        dy = (y - cy) / ry
+        rem = 1.0 - dy * dy
+        if rem <= 0:
+            continue
+        hw = int(rx * math.sqrt(rem))
+        fill_row(y, cx - hw, cx + hw + 1, mix(rgb, fn(y), alpha))
+
+
+def ellipse_glow(cx, cy, rx, ry, rgb):
+    """Big warm glow: concentric ellipses, alpha rising towards the
+    centre, each blended over the gradient background row by row.
+    A cheap stand-in for a wide Gaussian blur."""
+    steps = 12
+    for i in range(steps):
+        s = 1.0 - i * 0.065
+        a = 16 + int(58 * (i / (steps - 1)) ** 1.4)
+        rxi = int(rx * s)
+        ryi = int(ry * s)
+        for y in range(max(0, cy - ryi), min(W, cy + ryi + 1)):
+            dy = (y - cy) / ryi
+            rem = 1.0 - dy * dy
+            if rem <= 0:
+                continue
+            hw = int(rxi * math.sqrt(rem))
+            fill_row(y, cx - hw, cx + hw + 1, mix(rgb, bg_at(y), a))
+
+
+def ellipse_blush(cx, cy, rx, ry, rgb, alpha_max):
+    """Soft blush: concentric ellipses fading outwards, blended over
+    the cream face fur."""
+    steps = 6
+    for i in range(steps):
+        s = 1.0 - i * 0.14
+        a = int(10 + (alpha_max - 10) * (i / (steps - 1)) ** 1.5)
+        ellipse_soft(cx, cy, int(rx * s), int(ry * s), rgb, a, CREAM_FUR)
+
+
+def polygon(points, rgb):
+    """Solid filled polygon (even-odd scanline fill)."""
+    if len(points) < 3:
+        return
+    ys = [p[1] for p in points]
+    y0, y1 = max(0, min(ys)), min(W - 1, max(ys))
+    n = len(points)
+    for y in range(y0, y1 + 1):
+        xs = []
+        for i in range(n):
+            x0, yy0 = points[i]
+            x1, yy1 = points[(i + 1) % n]
+            if (yy0 <= y < yy1) or (yy1 <= y < yy0):
+                t = (y - yy0) / (yy1 - yy0)
+                xs.append(x0 + t * (x1 - x0))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            fill_row(y, int(math.ceil(xs[k])), int(math.floor(xs[k + 1])) + 1,
+                     rgb)
+
+
+def polygon_soft(points, rgb, alpha, base):
+    """Filled polygon blended over a per-row base colour."""
+    if len(points) < 3:
+        return
+    fn = base if callable(base) else (lambda _y: base)
+    ys = [p[1] for p in points]
+    y0, y1 = max(0, min(ys)), min(W - 1, max(ys))
+    n = len(points)
+    for y in range(y0, y1 + 1):
+        xs = []
+        for i in range(n):
+            x0, yy0 = points[i]
+            x1, yy1 = points[(i + 1) % n]
+            if (yy0 <= y < yy1) or (yy1 <= y < yy0):
+                t = (y - yy0) / (yy1 - yy0)
+                xs.append(x0 + t * (x1 - x0))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            fill_row(y, int(math.ceil(xs[k])),
+                     int(math.floor(xs[k + 1])) + 1, mix(rgb, fn(y), alpha))
+
+
+def round_rect(x0, y0, x1, y1, r, rgb):
+    """Filled rounded rectangle."""
+    fill_rect(x0 + r, y0, x1 - r, y1, rgb)
+    fill_rect(x0, y0 + r, x1, y1 - r, rgb)
+    for (ccx, ccy) in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+        ellipse(ccx, ccy, r, r, rgb)
+
+
+def stamp(cx, cy, r, rgb):
+    """Small filled disc, used to draw thick lines and arcs."""
+    ellipse(cx, cy, r, r, rgb)
+
+
+def line(x0, y0, x1, y1, rgb, width):
+    """Thick straight line drawn as a chain of discs."""
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy)
+    steps = max(1, int(length / max(2, width // 2)))
+    r = width // 2
+    for i in range(steps + 1):
+        t = i / steps
+        stamp(int(x0 + dx * t), int(y0 + dy * t), r, rgb)
+
+
+def arc(cx, cy, rx, ry, start_deg, end_deg, rgb, width):
+    """Thick elliptical arc (degrees, clockwise from 3 o'clock)."""
+    if end_deg < start_deg:
+        end_deg += 360
+    span = end_deg - start_deg
+    length = math.radians(span) * (rx + ry) / 2.0
+    steps = max(2, int(length / max(2, width // 2)))
+    r = width // 2
+    for i in range(steps + 1):
+        a = math.radians(start_deg + span * i / steps)
+        stamp(int(cx + rx * math.cos(a)), int(cy + ry * math.sin(a)), r, rgb)
+
+
+# -------------------------------------------------------------- PNG writer
+def _chunk(kind, data):
+    out = struct.pack(">I", len(data)) + kind + data
+    out += struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return out
+
+
+def encode_png(rgb_bytes, width, height):
+    """Encode raw RGB bytes as a PNG (filter 0 on every scanline)."""
+    raw = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw.append(0)
+        raw += rgb_bytes[y * stride:(y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + _chunk(b"IEND", b""))
+
+
+def downsample():
+    """Box-average the 2x working canvas down to SIZE x SIZE."""
+    out = bytearray(SIZE * SIZE * 3)
+    src = BUF
+    for y in range(SIZE):
+        r0 = (2 * y) * W * 3
+        r1 = (2 * y + 1) * W * 3
+        o = y * SIZE * 3
+        for x in range(SIZE):
+            i0 = r0 + x * 6
+            i1 = r1 + x * 6
+            out[o] = (src[i0] + src[i0 + 3] + src[i1] + src[i1 + 3] + 2) // 4
+            out[o + 1] = (src[i0 + 1] + src[i0 + 4] + src[i1 + 1]
+                          + src[i1 + 4] + 2) // 4
+            out[o + 2] = (src[i0 + 2] + src[i0 + 5] + src[i1 + 2]
+                          + src[i1 + 5] + 2) // 4
+            o += 3
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- the cat
+def ear(tip, base_left, base_right, fill, inner):
+    """Pointed ear: outer triangle plus a smaller pink inner triangle."""
+    polygon([tip, base_left, base_right], fill)
     mx = (base_left[0] + base_right[0]) // 2
     my = (base_left[1] + base_right[1]) // 2
     ix = (tip[0] + mx) // 2
     iy = (tip[1] + my) // 2
-    d.polygon([(ix, iy - 26), (mx - 62, my - 6),
-               (mx + 62, my - 6)], fill=inner)
+    polygon([(ix, iy - 26), (mx - 62, my - 6), (mx + 62, my - 6)], inner)
 
 
-def _eye(d, cx, cy, r):
+def eye(cx, cy, r):
     """One huge glossy eye, gazing slightly upward."""
-    # Soft eye rim.
-    d.ellipse([cx - r - 6, cy - r - 6,
-               cx + r + 6, cy + r + 6], fill=GINGER_LIGHT)
-    # Iris / pupil: deep warm brown.
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=EYE_BROWN)
-    # Big highlight (upper left) + small sparkle (lower right).
-    hr = int(r * 0.38)
-    d.ellipse([cx - r * 0.45 - hr, cy - r * 0.55 - hr,
-               cx - r * 0.45 + hr, cy - r * 0.55 + hr], fill=WHITE)
-    sr = int(r * 0.16)
-    d.ellipse([cx + r * 0.42 - sr, cy + r * 0.35 - sr,
-               cx + r * 0.42 + sr, cy + r * 0.35 + sr], fill=WHITE)
+    ellipse(cx, cy, r + 6, r + 6, GINGER_LIGHT)   # soft rim
+    ellipse(cx, cy, r, r, EYE_BROWN)              # deep warm brown
+    hr = int(r * 0.38)                            # big highlight
+    ellipse(int(cx - r * 0.45), int(cy - r * 0.55), hr, hr, WHITE)
+    sr = int(r * 0.16)                            # small sparkle
+    ellipse(int(cx + r * 0.42), int(cy + r * 0.35), sr, sr, WHITE)
 
 
-def _paw(d, cx, cy, w, h, angle=0):
+def paw(cx, cy, w, h):
     """One raised front paw with pink toe beans."""
-    _rr(d, [cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2],
-        r=int(w * 0.42), fill=CREAM_FUR, outline=GINGER_DARK, width=4)
-    # Toe-bean pads.
+    x0, y0 = cx - w // 2, cy - h // 2
+    x1, y1 = cx + w // 2, cy + h // 2
+    round_rect(x0, y0, x1, y1, int(w * 0.42), GINGER_DARK)
+    round_rect(x0 + 4, y0 + 4, x1 - 4, y1 - 4, int(w * 0.42) - 4, CREAM_FUR)
     bw, bh = int(w * 0.20), int(h * 0.16)
-    for dx in (-1, 0, 1):
+    for dx in (-1, 0, 1):                         # three toe beans
         bx = cx + dx * int(w * 0.26)
         by = cy - int(h * 0.18)
-        d.ellipse([bx - bw // 2, by - bh // 2, bx + bw // 2, by + bh // 2],
-                  fill=PINK_SOFT)
-    # Main pad.
-    d.ellipse([cx - int(w * 0.20), cy - int(h * 0.05),
-               cx + int(w * 0.20), cy + int(h * 0.22)], fill=PINK_SOFT)
+        ellipse(bx, by, bw // 2, bh // 2, PINK_SOFT)
+    ellipse(cx, cy + int(h * 0.08), int(w * 0.20), int(h * 0.135),
+            PINK_SOFT)                            # main pad
 
 
-def _heart(d, cx, cy, s, fill):
-    """Tiny heart centred at (cx, cy) with size s."""
-    d.ellipse([cx - s, cy - s // 2, cx, cy + s // 2], fill=fill)
-    d.ellipse([cx, cy - s // 2, cx + s, cy + s // 2], fill=fill)
-    d.polygon([(cx - s, cy), (cx + s, cy), (cx, cy + s)], fill=fill)
+def heart(cx, cy, s, rgb, alpha=None):
+    """Tiny heart centred at (cx, cy), solid pink."""
+    polygon([(cx - s, cy), (cx + s, cy), (cx, cy + s)], rgb)
+    ellipse(cx - s // 2, cy - s // 4, s // 2, s // 4, rgb)
+    ellipse(cx + s // 2, cy - s // 4, s // 2, s // 4, rgb)
 
 
-def _yarn_ball(d, cx, cy, r):
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(244, 120, 110))
+def yarn_ball(cx, cy, r):
+    """Red yarn ball with curved wraps and a loose thread."""
+    ellipse(cx, cy, r, r, YARN)
     for i in range(-2, 3):
         y0 = cy + i * r // 3
-        d.arc([cx - r, y0 - r // 2, cx + r, y0 + r // 2],
-              start=200, end=340, fill=(214, 84, 76), width=5)
-        d.arc([cx - r, y0 - r // 2, cx + r, y0 + r // 2],
-              start=20, end=160, fill=(255, 160, 148), width=4)
-    # Loose thread curling away.
-    d.arc([cx + r // 2, cy + r // 3, cx + int(r * 2.1), cy + int(r * 1.5)],
-          start=250, end=60, fill=(214, 84, 76), width=5)
+        arc(cx, y0, r, r // 2, 200, 340, YARN_DARK, 5)
+        arc(cx, y0, r, r // 2, 20, 160, YARN_LIGHT, 4)
+    arc(int(cx + r * 1.3), int(cy + r * 0.9), int(r * 0.8), int(r * 0.6),
+        250, 420, YARN_DARK, 5)
 
 
-def draw() -> Image.Image:
-    img = Image.new("RGB", (W, W), CREAM_TOP)
-    d = ImageDraw.Draw(img, "RGBA")
+def bow(bx, by):
+    """Pink bow on the right ear."""
+    polygon([(bx - 95, by - 55), (bx - 20, by), (bx - 95, by + 55)], PINK)
+    polygon([(bx + 95, by - 55), (bx + 20, by), (bx + 95, by + 55)], PINK)
+    ellipse(bx, by, 30, 30, PINK_DARK)
+
+
+def draw():
+    cx = W // 2
 
     # --- background: vertical gradient + warm glow behind the cat ---
-    grad = Image.new("RGB", (1, W))
-    gd = ImageDraw.Draw(grad)
-    for y in range(W):
-        t = y / (W - 1)
-        gd.point((0, y), tuple(
-            int(CREAM_TOP[i] + (CREAM_BOT[i] - CREAM_TOP[i]) * t)
-            for i in range(3)))
-    img = grad.resize((W, W))
-    d = ImageDraw.Draw(img, "RGBA")
+    bg_vertical_gradient()
+    ellipse_glow(cx, cx, 700, 760, GLOW)
 
-    # Fill the layer with the glow colour at alpha 0 first: blurring an
-    # RGBA layer whose transparent pixels are black darkens the fringe.
-    glow = Image.new("RGBA", (W, W), GLOW + (0,))
-    gd2 = ImageDraw.Draw(glow)
-    gd2.ellipse([W // 2 - 700, W // 2 - 760,
-                 W // 2 + 700, W // 2 + 760],
-                fill=GLOW + (255,))
-    glow = glow.filter(ImageFilter.GaussianBlur(180))
-    img = Image.alpha_composite(img.convert("RGBA"), glow)
-    d = ImageDraw.Draw(img, "RGBA")
-
-    # Faint polka dots, fixed positions.
+    # Faint polka dots, fixed positions (solid white, as in the reference).
     for (x, y, r, a) in [
             (150, 220, 26, 26), (1890, 260, 30, 24), (240, 1560, 28, 24),
             (1830, 1620, 26, 26), (330, 900, 20, 20), (1760, 900, 20, 20),
             (980, 150, 22, 22), (1080, 1900, 22, 22)]:
-        d.ellipse([x - r, y - r,
-                   x + r, y + r],
-                  fill=(255, 255, 255, a))
+        ellipse(x, y, r, r, WHITE)
 
     # --- ground shadow ---
-    d.ellipse([W // 2 - 430, 1560, W // 2 + 430, 1690],
-              fill=(214, 164, 120, 110))
-
-    cx = W // 2
+    ellipse(cx, 1625, 430, 65, SHADOW)
 
     # --- body / fluffy chest ---
-    _ellipse(d, [cx - 330, 1180, cx + 330, 1760],
-             fill=CREAM_FUR)
-    # Ginger patches on the chest.
-    _ellipse(d, [cx - 330, 1300, cx - 90, 1560],
-             fill=GINGER_LIGHT)
-    _ellipse(d, [cx + 140, 1420, cx + 330, 1640],
-             fill=GINGER_LIGHT)
+    ellipse(cx, 1470, 330, 290, CREAM_FUR)
+    ellipse(cx - 210, 1430, 120, 130, GINGER_LIGHT)   # ginger patches
+    ellipse(cx + 235, 1530, 95, 110, GINGER_LIGHT)
 
     # --- ears (behind the head) ---
-    _ear(d, (cx - 330, 300), (cx - 520, 640),
-         (cx - 150, 640), GINGER, PINK_SOFT)
-    _ear(d, (cx + 330, 300), (cx + 150, 640),
-         (cx + 520, 640), GINGER, PINK_SOFT)
+    ear((cx - 330, 300), (cx - 520, 640), (cx - 150, 640),
+        GINGER, PINK_SOFT)
+    ear((cx + 330, 300), (cx + 150, 640), (cx + 520, 640),
+        GINGER, PINK_SOFT)
 
-    # --- head: big round face ---
-    _ellipse(d, [cx - 470, 480, cx + 470, 1420],
-             fill=GINGER)
-    # Soft darker outline so the face reads crisply against the glow.
-    d.ellipse([cx - 470, 480, cx + 470, 1420],
-              outline=GINGER_DARK, width=6)
+    # --- head: big round face, darker rim for a crisp edge ---
+    ellipse(cx, 950, 473, 473, GINGER_DARK)
+    ellipse(cx, 950, 470, 470, GINGER)
     # Fluffy tuft where the head meets the chest.
     for dx, dh in ((-260, 60), (-130, 84), (0, 96), (130, 84), (260, 60)):
-        d.polygon([(cx + dx - 34, 1330),
-                   (cx + dx + 34, 1330),
-                   (cx + dx, (1330 + dh))], fill=GINGER)
+        polygon([(cx + dx - 34, 1330), (cx + dx + 34, 1330),
+                 (cx + dx, 1330 + dh)], GINGER)
     # Lighter face mask (cheeks / muzzle zone).
-    _ellipse(d, [cx - 360, 880, cx + 360, 1400],
-             fill=CREAM_FUR)
+    ellipse(cx, 1140, 360, 260, CREAM_FUR)
     # Forehead stripes.
     for dx in (-150, 0, 150):
-        d.arc([cx + dx - 90, 560,
-               cx + dx + 90, 820],
-              start=250, end=290, fill=GINGER_DARK, width=14)
+        arc(cx + dx, 690, 90, 130, 250, 290, GINGER_DARK, 14)
 
     # --- eyes: huge, glossy, gazing up ---
-    _eye(d, cx - 195, 930, 105)
-    _eye(d, cx + 195, 930, 105)
+    eye(cx - 195, 930, 105)
+    eye(cx + 195, 930, 105)
 
     # --- blush ---
-    blush = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(blush)
-    bd.ellipse([cx - 380, 1080, cx - 200, 1170],
-               fill=(255, 120, 150, 90))
-    bd.ellipse([cx + 200, 1080, cx + 380, 1170],
-               fill=(255, 120, 150, 90))
-    blush = blush.filter(ImageFilter.GaussianBlur(24))
-    img = Image.alpha_composite(img, blush)
-    d = ImageDraw.Draw(img, "RGBA")
+    ellipse_blush(cx - 290, 1125, 90, 45, BLUSH, 90)
+    ellipse_blush(cx + 290, 1125, 90, 45, BLUSH, 90)
 
     # --- nose + mouth ---
     nx, ny = cx, 1130
-    d.polygon([(nx - 52, ny - 18), (nx + 52, ny - 18),
-               (nx, ny + 42)], fill=NOSE_PINK)
-    # Little "w" mouth.
-    d.arc([nx - 78, ny + 30, nx, ny + 130],
-          start=0, end=180, fill=(150, 90, 70), width=9)
-    d.arc([nx, ny + 30, nx + 78, ny + 130],
-          start=0, end=180, fill=(150, 90, 70), width=9)
+    polygon([(nx - 52, ny - 18), (nx + 52, ny - 18), (nx, ny + 42)],
+            NOSE_PINK)
+    arc(nx - 39, ny + 80, 39, 50, 0, 180, MOUTH, 9)    # little "w" mouth
+    arc(nx + 39, ny + 80, 39, 50, 0, 180, MOUTH, 9)
     # Tiny tongue peeking out.
-    d.rounded_rectangle([nx - 34, ny + 96,
-                         nx + 34, ny + 158],
-                        radius=30, fill=PINK)
-    d.line([nx, ny + 96, nx, ny + 150],
-           fill=PINK_DARK, width=4)
+    round_rect(nx - 34, ny + 96, nx + 34, ny + 158, 30, PINK)
+    line(nx, ny + 96, nx, ny + 150, PINK_DARK, 4)
 
     # --- whiskers ---
     for side in (-1, 1):
         bx = cx + side * 300
         by = 1120
         for k, dy in enumerate((-46, 0, 46)):
-            d.line([bx, by + dy,
-                    bx + side * (210 - k * 18),
-                    by + (dy + (k - 1) * 34)],
-                   fill=WHISKER + (200,), width=6)
+            line(bx, by + dy, bx + side * (210 - k * 18),
+                 by + dy + (k - 1) * 34, WHISKER, 6)
 
     # --- raised paws, pressed together (begging pose) ---
-    _paw(d, cx - 118, 1470, 210, 260)
-    _paw(d, cx + 118, 1470, 210, 260)
+    paw(cx - 118, 1470, 210, 260)
+    paw(cx + 118, 1470, 210, 260)
 
     # --- pink bow on the right ear ---
-    bx, by = cx + 330, 470
-    d.polygon([(bx - 95, by - 55), (bx - 20, by),
-               (bx - 95, by + 55)], fill=PINK)
-    d.polygon([(bx + 95, by - 55), (bx + 20, by),
-               (bx + 95, by + 55)], fill=PINK)
-    d.ellipse([bx - 30, by - 30, bx + 30, by + 30],
-              fill=PINK_DARK)
+    bow(cx + 330, 470)
 
     # --- yarn ball + floating hearts ---
-    _yarn_ball(d, 240, 1760, 110)
-    _heart(d, 330, 420, 34, PINK + (220,))
-    _heart(d, 1730, 480, 26, PINK + (200,))
-    _heart(d, 1800, 1180, 30, PINK_SOFT + (220,))
-
-    # No vignette: keep the backdrop clean cream so the cat stays the
-    # clear subject and nothing muddies the edges.
-    return img.convert("RGB").resize((SIZE, SIZE), Image.LANCZOS)
+    yarn_ball(240, 1760, 110)
+    heart(330, 420, 34, PINK, 220)
+    heart(1730, 480, 26, PINK, 200)
+    heart(1800, 1180, 30, PINK_SOFT, 220)
 
 
-def main() -> None:
-    out_dir = "/output"
-    os.makedirs(out_dir, exist_ok=True)  # never chmod the directory itself
-    img = draw()
-    path = os.path.join(out_dir, "entry.png")
-    img.save(path, format="PNG", optimize=True)
-    os.chmod(path, 0o644)  # only the file we created, never /output itself
-    print(f"wrote {path}: {img.size[0]}x{img.size[1]}, "
-          f"{os.path.getsize(path)} bytes")
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)  # never chmod the directory itself
+    draw()
+    png = encode_png(downsample(), SIZE, SIZE)
+    with open(OUT_PATH, "wb") as f:
+        f.write(png)
+    os.chmod(OUT_PATH, 0o644)  # only the file we created, never /output
+    print("wrote %s: %dx%d, %d bytes"
+          % (OUT_PATH, SIZE, SIZE, len(png)))
 
 
 if __name__ == "__main__":
